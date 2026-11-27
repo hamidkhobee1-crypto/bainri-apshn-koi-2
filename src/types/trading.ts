@@ -8,7 +8,6 @@ export type AssetId =
   | 'DOGEUSDT'
   | 'AVAXUSDT'
   | 'TRXUSDT'
-  | 'TONUSDT'
   | 'DOTUSDT'
   | 'LINKUSDT'
   | 'SUIUSDT'
@@ -47,6 +46,7 @@ export type MarketDataSource =
   | 'binance_vision'
   | 'binance'
   | 'okx'
+  | 'bybit'
   | 'yahoo_fx'
   | 'synthetic';
 

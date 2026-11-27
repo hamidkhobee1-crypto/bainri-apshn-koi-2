@@ -17,6 +17,7 @@ import {
   fetchBinance24hTickers,
   fetchBinanceKlines,
   fetchBybitKlines,
+  fetchExactClosedCandle,
   fetchOkx24hTickers,
   fetchOkxKlines,
   fetchYahooEurUsdKlines,
@@ -25,7 +26,7 @@ import {
 } from './market';
 import { settleDueSignals } from './settle';
 
-const WORKER_VERSION = '2.0.0';
+const WORKER_VERSION = '2.1.0';
 const APP_NAME = 'bainri-apshn-koi-2';
 
 type Bindings = Env & Record<string, unknown>;
@@ -61,6 +62,47 @@ app.get('/api/health', async (c) => {
     time: Date.now(),
   });
 });
+
+/* ------------------------------------------------------------------ */
+/* Lazy server-side settlement (no cron needed on the free plan)         */
+/* Any history/stats read settles due PENDING signals first.             */
+/* ------------------------------------------------------------------ */
+
+async function countDueSignals(env: Env): Promise<number> {
+  const store = createTursoClient(env);
+  if (!store.available) return 0;
+  try {
+    const result = await store.execute(
+      `SELECT COUNT(*) AS due FROM signals
+        WHERE status = 'PENDING' AND candle_close_time <= ?`,
+      [Date.now() - 2000]
+    );
+    const row = result.rows[0] as { due?: unknown } | undefined;
+    const due = Number(row?.due ?? 0);
+    return Number.isFinite(due) ? due : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Settle due signals inline (small batches) or in the background. */
+async function lazySettle(
+  c: { env: Env; executionCtx: { waitUntil(promise: Promise<unknown>): void } }
+): Promise<void> {
+  const due = await countDueSignals(c.env);
+  if (due === 0) return;
+  if (due <= 5) {
+    try {
+      await settleDueSignals(c.env, Date.now());
+    } catch {
+      // Client fallback still applies; next read retries
+    }
+    return;
+  }
+  c.executionCtx.waitUntil(
+    settleDueSignals(c.env, Date.now()).catch(() => undefined)
+  );
+}
 
 /* ------------------------------------------------------------------ */
 /* Market data proxy (ported from original Express server.ts)           */
@@ -117,6 +159,31 @@ app.get('/api/klines/:assetId', async (c) => {
   }
 
   return c.json({ error: 'Upstream market data unavailable' }, 503);
+});
+
+/** Exact closed 5m candle by open time — the single settlement venue (OKX→Bybit→Binance).
+ *  Client and server both settle from THIS feed so history numbers always match. */
+app.get('/api/candle/:assetId/:openTime', async (c) => {
+  const assetId = c.req.param('assetId') as AssetId;
+  const openTime = Number(c.req.param('openTime'));
+  if (!ASSET_IDS.includes(assetId) || !Number.isFinite(openTime) || openTime <= 0) {
+    return c.json({ error: 'Invalid assetId or openTime' }, 400);
+  }
+
+  // A closed candle never changes -> long edge cache is safe
+  const cache = caches.default;
+  const hit = await cache.match(c.req.url);
+  if (hit) return hit;
+
+  const candle = await fetchExactClosedCandle(assetId, openTime);
+  if (!candle) {
+    return c.json({ error: 'Candle not closed/available yet' }, 404);
+  }
+
+  const res = c.json({ candle, assetId, openTime });
+  res.headers.set('Cache-Control', 's-maxage=600');
+  c.executionCtx.waitUntil(cache.put(c.req.url, res.clone()));
+  return res;
 });
 
 app.get('/api/tickers', async (c) => {
@@ -244,7 +311,8 @@ app.post('/api/signals', async (c) => {
            WHEN excluded.status <> 'PENDING' AND settled_at IS NULL
            THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
            ELSE settled_at
-         END`,
+         END
+       WHERE signals.status = 'PENDING'`,
       [
         body.id as string,
         body.assetId as string,
@@ -298,6 +366,19 @@ app.patch('/api/signals/:id', async (c) => {
   const entry = isFiniteNum(body.entryPrice) ? body.entryPrice : null;
 
   try {
+    // Guard: a settled (WIN/LOSS) row is immutable — the server settlement is truth
+    const existing = await store.execute(
+      'SELECT id, status FROM signals WHERE id = ?',
+      [id]
+    );
+    const current = existing.rows[0] as { id?: unknown; status?: unknown } | undefined;
+    if (!current) {
+      return c.json({ error: 'not found' }, 404);
+    }
+    if (current.status !== 'PENDING') {
+      return c.json({ ok: true, locked: true, signal: current });
+    }
+
     const results = await store.batch([
       {
         sql: `UPDATE signals
@@ -308,7 +389,7 @@ app.patch('/api/signals/:id', async (c) => {
                        WHEN settled_at IS NULL THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                        ELSE settled_at
                      END
-               WHERE id = ?`,
+               WHERE id = ? AND status = 'PENDING'`,
         args: [body.status, body.closePrice, entry, id],
       },
       {
@@ -336,6 +417,9 @@ app.get('/api/signals', async (c) => {
   if (!store.available) {
     return c.json({ error: 'Database not configured' }, 503);
   }
+
+  // Server-truth settlement before every history read (works with no browser online)
+  await lazySettle(c);
 
   const limitRaw = Number(c.req.query('limit') ?? '200');
   const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.round(limitRaw), 1), 500) : 200;
@@ -381,6 +465,8 @@ app.get('/api/stats', async (c) => {
   if (!store.available) {
     return c.json({ error: 'Database not configured' }, 503);
   }
+
+  await lazySettle(c);
 
   try {
     // Single-pipeline batch: one HTTP roundtrip to Turso, more resilient than 3 parallel calls

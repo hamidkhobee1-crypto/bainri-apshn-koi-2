@@ -110,18 +110,6 @@ export const ASSETS: AssetConfig[] = [
     volatility: 0.0025,
   },
   {
-    id: 'TONUSDT',
-    label: 'TON/USDT',
-    shortLabel: 'تون‌کوین',
-    binanceSymbol: 'TONUSDT',
-    ccFsym: 'TON',
-    ccTsym: 'USDT',
-    tvSymbol: 'BINANCE:TONUSDT',
-    decimals: 4,
-    basePrice: 1.6,
-    volatility: 0.0035,
-  },
-  {
     id: 'DOTUSDT',
     label: 'DOT/USDT',
     shortLabel: 'پولکادات',

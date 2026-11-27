@@ -271,14 +271,20 @@ export default function App() {
       const targetOpenTime = targetNextCandle ? currentCandleClose : currentCandleStart;
       const targetCloseTime = targetOpenTime + FIVE_MINUTES_MS;
 
-      // Always capture the freshest live market price instead of potentially stale REST entryPrice
+      // Entry preview: for mid-candle targets use the target candle's OPEN
+      // (chart-consistent); for next-candle targets this is a preview that is
+      // re-synced to the exact candle open the moment that candle opens.
       const liveTicker = tickersRef.current[pred.assetId];
       const liveCandle = liveCandlesRef.current[pred.assetId];
       const freshestPrice =
         liveTicker && now - liveTicker.updatedAt < 10_000
           ? liveTicker.price
           : liveCandle?.close ?? pred.entryPrice;
-      const entry = customEntryPrice ?? freshestPrice;
+      const targetCandleOpen = !targetNextCandle
+        ? candlesCacheRef.current[pred.assetId]?.find((c) => c.time === targetOpenTime)?.open ??
+          (liveCandle && liveCandle.time === targetOpenTime ? liveCandle.open : undefined)
+        : undefined;
+      const entry = customEntryPrice ?? targetCandleOpen ?? freshestPrice;
 
       if (soundEnabledRef.current) {
         playSignalChime(pred.direction);
@@ -314,7 +320,6 @@ export default function App() {
       (sig) =>
         sig.status === 'PENDING' &&
         sig.assetId === assetId &&
-        sig.candleOpenTime > sig.issuedAt &&
         !syncedEntryIdsRef.current.has(sig.id) &&
         Math.abs(candle.time - sig.candleOpenTime) < 30_000
     );
@@ -325,7 +330,6 @@ export default function App() {
         if (
           sig.status !== 'PENDING' ||
           sig.assetId !== assetId ||
-          sig.candleOpenTime <= sig.issuedAt ||
           syncedEntryIdsRef.current.has(sig.id) ||
           Math.abs(candle.time - sig.candleOpenTime) >= 30_000
         ) {
@@ -503,23 +507,21 @@ export default function App() {
 
       const candleMap = new Map(results.map((r) => [r.id, r.candles]));
 
-      // Fetch exact historical bar from Binance if a pending signal is outside the 220-bar window
+      // Fetch the exact closed bar from the unified venue feed (worker endpoint)
+      // for EVERY due signal — venue-consistent entry/close, chart-independent.
       const exactFallbackMap = new Map<string, Candle>();
       await Promise.all(
         readyToSettle.map(async (sig) => {
-          const wsClosed = closedKlinesRef.current[`${sig.assetId}:${sig.candleOpenTime}`];
-          if (wsClosed) return;
-          const candles = candleMap.get(sig.assetId) ?? candlesCacheRef.current[sig.assetId] ?? [];
-          const found = candles.find((c) => Math.abs(c.time - sig.candleOpenTime) < 30_000);
-          if (!found) {
-            const asset = ASSET_MAP[sig.assetId];
-            if (asset) {
-              const fetched = await fetchExactCandleByOpenTime(asset, sig.candleOpenTime);
-              if (fetched) {
-                closedKlinesRef.current[`${sig.assetId}:${sig.candleOpenTime}`] = fetched;
-                exactFallbackMap.set(sig.id, fetched);
-              }
+          const asset = ASSET_MAP[sig.assetId];
+          if (!asset) return;
+          try {
+            const fetched = await fetchExactCandleByOpenTime(asset, sig.candleOpenTime);
+            if (fetched) {
+              closedKlinesRef.current[`${sig.assetId}:${sig.candleOpenTime}`] = fetched;
+              exactFallbackMap.set(sig.id, fetched);
             }
+          } catch {
+            // Handled by map/ws fallbacks below
           }
         })
       );
@@ -529,70 +531,42 @@ export default function App() {
           if (sig.status !== 'PENDING') return sig;
 
           const currentNow = Date.now();
-          const wsClosed =
-            closedKlinesRef.current[`${sig.assetId}:${sig.candleOpenTime}`] ??
-            exactFallbackMap.get(sig.id);
-
-          if (!wsClosed && currentNow < sig.candleCloseTime + 1500) {
+          if (currentNow < sig.candleCloseTime + 1500) {
             return sig;
           }
 
-          let settledCandle: Candle | undefined = wsClosed;
           const candles = candleMap.get(sig.assetId) ?? candlesCacheRef.current[sig.assetId] ?? [];
+          const exactCandle =
+            exactFallbackMap.get(sig.id) ??
+            candles.find((c) => c.time === sig.candleOpenTime) ??
+            closedKlinesRef.current[`${sig.assetId}:${sig.candleOpenTime}`] ??
+            candles.find((c) => Math.abs(c.time - sig.candleOpenTime) < 30_000);
 
-          if (!settledCandle && candles.length > 0) {
-            const exactCandle = candles.find(
-              (c) => Math.abs(c.time - sig.candleOpenTime) < 30_000
-            );
-            const hasNewerCandle = candles.some(
-              (c) => c.time >= sig.candleOpenTime + FIVE_MINUTES_MS - 30_000
-            );
+          if (!exactCandle) return sig;
 
-            if (exactCandle && (hasNewerCandle || currentNow >= sig.candleCloseTime + 3500)) {
-              settledCandle = exactCandle;
-            } else if (!exactCandle && currentNow >= sig.candleCloseTime + 5000) {
-              // Only fallback to nearest candle if within 10 minutes of sig.candleOpenTime
-              const nearest = candles.find(
-                (c) => Math.abs(c.time - sig.candleOpenTime) <= FIVE_MINUTES_MS
-              );
-              if (nearest) {
-                settledCandle = nearest;
-              }
-            }
-          }
+          const hasNewerCandle = candles.some(
+            (c) => c.time >= sig.candleOpenTime + FIVE_MINUTES_MS - 30_000
+          );
+          const candleReallyClosed =
+            Boolean(exactFallbackMap.get(sig.id)) ||
+            hasNewerCandle ||
+            currentNow >= sig.candleCloseTime + 3500;
+          if (!candleReallyClosed) return sig;
 
-          let closePrice: number | undefined = settledCandle?.close;
-          let resolvedEntryPrice = sig.entryPrice;
-
-          // If this was a next-candle signal, lock entryPrice to the exact candle open price
-          if (
-            settledCandle &&
-            sig.candleOpenTime > sig.issuedAt &&
-            !syncedEntryIdsRef.current.has(sig.id)
-          ) {
-            resolvedEntryPrice = settledCandle.open;
-            syncedEntryIdsRef.current.add(sig.id);
-          }
-
-          if (closePrice === undefined && currentNow >= sig.candleCloseTime + 8000) {
-            // Last-resort fallback only when offline/synthetic & signal is recent
-            if (currentNow - sig.candleCloseTime < 15 * 60_000) {
-              closePrice =
-                tickersRef.current[sig.assetId]?.price ??
-                liveCandlesRef.current[sig.assetId]?.close;
-            }
-          }
-
-          if (closePrice === undefined) return sig;
+          // Authoritative convention: entry = target candle OPEN, settle = its CLOSE.
+          // No ticker / nearest-candle fallbacks — numbers must match the real bar.
+          const entry = exactCandle.open;
+          const closePrice = exactCandle.close;
+          if (!Number.isFinite(entry) || !Number.isFinite(closePrice)) return sig;
 
           const isWin =
             sig.direction === 'CALL'
-              ? closePrice > resolvedEntryPrice
-              : closePrice < resolvedEntryPrice;
+              ? closePrice > entry
+              : closePrice < entry;
 
           return {
             ...sig,
-            entryPrice: resolvedEntryPrice,
+            entryPrice: entry,
             closePrice,
             status: isWin ? 'WIN' : 'LOSS',
           };
@@ -625,7 +599,16 @@ export default function App() {
           }
         }
 
-        syncTargetCandleEntries(assetId, candle);
+        // Entry sync only when the chart itself is fed by Binance — never mix venues.
+        const feedSource = sourceCacheRef.current[assetId];
+        if (
+          feedSource !== 'okx' &&
+          feedSource !== 'bybit' &&
+          feedSource !== 'yahoo_fx' &&
+          feedSource !== 'synthetic'
+        ) {
+          syncTargetCandleEntries(assetId, candle);
+        }
         setLiveCandles((prev) => ({ ...prev, [assetId]: candle }));
         setTickers((prev) => {
           const prevTicker = prev[assetId];
@@ -751,42 +734,41 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [scanAllAssets, settlePendingSignals]);
 
-  const handleManualSettleSignal = useCallback((signalId: string) => {
+  const handleManualSettleSignal = useCallback(async (signalId: string) => {
     const now = Date.now();
+    const sig = signalsRef.current.find((s) => s.id === signalId && s.status === 'PENDING');
+    if (!sig) return;
+
+    // Never settle before the target candle has really closed (no fake numbers)
+    const cachedCandles = candlesCacheRef.current[sig.assetId] ?? [];
+    const hasNewerCandle = cachedCandles.some(
+      (c) => c.time >= sig.candleOpenTime + FIVE_MINUTES_MS - 30_000
+    );
+    let exactClosed: Candle | null | undefined =
+      closedKlinesRef.current[`${sig.assetId}:${sig.candleOpenTime}`] ??
+      (hasNewerCandle
+        ? cachedCandles.find((c) => c.time === sig.candleOpenTime)
+        : undefined);
+    if (!exactClosed && now >= sig.candleCloseTime + 3500) {
+      const asset = ASSET_MAP[sig.assetId];
+      exactClosed = asset ? await fetchExactCandleByOpenTime(asset, sig.candleOpenTime) : null;
+    }
+    if (!exactClosed) return;
+
+    // Authoritative convention: entry = target candle OPEN, settle = its CLOSE.
+    const entry = exactClosed.open;
+    const closePrice = exactClosed.close;
+    if (!Number.isFinite(entry) || !Number.isFinite(closePrice)) return;
+
+    const isWin =
+      sig.direction === 'CALL' ? closePrice > entry : closePrice < entry;
+
     setSignals((prev) =>
-      prev.map((sig) => {
-        if (sig.id !== signalId || sig.status !== 'PENDING') return sig;
-
-        const exactClosed =
-          closedKlinesRef.current[`${sig.assetId}:${sig.candleOpenTime}`] ??
-          (now >= sig.candleCloseTime
-            ? candlesCacheRef.current[sig.assetId]?.find(
-                (c) => Math.abs(c.time - sig.candleOpenTime) < 30_000
-              )
-            : undefined);
-
-        const resolvedEntry =
-          exactClosed && sig.candleOpenTime > sig.issuedAt && !syncedEntryIdsRef.current.has(sig.id)
-            ? exactClosed.open
-            : sig.entryPrice;
-
-        const closePrice =
-          exactClosed?.close ??
-          tickersRef.current[sig.assetId]?.price ??
-          liveCandlesRef.current[sig.assetId]?.close ??
-          candlesCacheRef.current[sig.assetId]?.slice(-1)[0]?.close;
-        if (closePrice === undefined) return sig;
-        const isWin =
-          sig.direction === 'CALL'
-            ? closePrice > resolvedEntry
-            : closePrice < resolvedEntry;
-        return {
-          ...sig,
-          entryPrice: resolvedEntry,
-          closePrice,
-          status: isWin ? 'WIN' : 'LOSS',
-        };
-      })
+      prev.map((s) =>
+        s.id === signalId && s.status === 'PENDING'
+          ? { ...s, entryPrice: entry, closePrice, status: isWin ? 'WIN' : 'LOSS' }
+          : s
+      )
     );
   }, []);
 

@@ -219,6 +219,24 @@ export async function fetchExactCandleByOpenTime(
     return null;
   }
 
+  // 1) Worker endpoint — the SAME unified venue (OKX→Bybit→Binance) the server
+  //    settles with, so client and server never disagree on numbers.
+  try {
+    const res = await fetch(
+      `/api/candle/${encodeURIComponent(asset.id)}/${encodeURIComponent(String(openTimeMs))}`,
+      { signal: AbortSignal.timeout(5000), headers: { Accept: 'application/json' } }
+    );
+    if (res.ok) {
+      const data = (await res.json()) as { candle?: Candle };
+      if (data?.candle && Number.isFinite(data.candle.open) && Number.isFinite(data.candle.close)) {
+        return data.candle;
+      }
+    }
+  } catch {
+    // Fall through to direct endpoints
+  }
+
+  // 2) Direct Binance fallback (works only where Binance is reachable)
   for (const baseUrl of ['https://data-api.binance.vision', 'https://api.binance.com']) {
     try {
       const url = `${baseUrl}/api/v3/klines?symbol=${encodeURIComponent(

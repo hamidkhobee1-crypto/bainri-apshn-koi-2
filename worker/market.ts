@@ -5,7 +5,7 @@
 
 export type AssetId =
   | 'BTCUSDT' | 'ETHUSDT' | 'SOLUSDT' | 'BNBUSDT' | 'XRPUSDT'
-  | 'ADAUSDT' | 'DOGEUSDT' | 'AVAXUSDT' | 'TRXUSDT' | 'TONUSDT'
+  | 'ADAUSDT' | 'DOGEUSDT' | 'AVAXUSDT' | 'TRXUSDT'
   | 'DOTUSDT' | 'LINKUSDT' | 'SUIUSDT' | 'LTCUSDT' | 'BCHUSDT'
   | 'NEARUSDT' | 'UNIUSDT' | 'APTUSDT' | 'PAXGUSDT' | 'EURUSD';
 
@@ -28,7 +28,7 @@ export interface TickerInfo {
 export const BINANCE_SYMBOLS: Record<AssetId, string> = {
   BTCUSDT: 'BTCUSDT', ETHUSDT: 'ETHUSDT', SOLUSDT: 'SOLUSDT', BNBUSDT: 'BNBUSDT',
   XRPUSDT: 'XRPUSDT', ADAUSDT: 'ADAUSDT', DOGEUSDT: 'DOGEUSDT', AVAXUSDT: 'AVAXUSDT',
-  TRXUSDT: 'TRXUSDT', TONUSDT: 'TONUSDT', DOTUSDT: 'DOTUSDT', LINKUSDT: 'LINKUSDT',
+  TRXUSDT: 'TRXUSDT', DOTUSDT: 'DOTUSDT', LINKUSDT: 'LINKUSDT',
   SUIUSDT: 'SUIUSDT', LTCUSDT: 'LTCUSDT', BCHUSDT: 'BCHUSDT', NEARUSDT: 'NEARUSDT',
   UNIUSDT: 'UNIUSDT', APTUSDT: 'APTUSDT', PAXGUSDT: 'PAXGUSDT', EURUSD: 'EURUSDT',
 };
@@ -228,6 +228,110 @@ export async function fetchExactBinanceCandle(
     } catch {
       // Try next endpoint
     }
+  }
+  return null;
+}
+
+/** Exact closed 5m bar from OKX for settlement (Workers egress to Binance is blocked). */
+export async function fetchExactOkxCandle(
+  binanceSymbol: string,
+  openTimeMs: number
+): Promise<Candle | null> {
+  try {
+    const instId = okxInstId(binanceSymbol);
+    // `after` returns rows strictly older than the ts (newest-first) -> first row is our bucket
+    const url =
+      `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}` +
+      `&bar=5m&after=${openTimeMs + 5 * 60_000}&limit=3`;
+    const res = await fetch(url, {
+      headers: FETCH_HEADERS,
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return null;
+    const payload = (await res.json()) as OkxCandleResponse & {
+      data?: Array<[string, string, string, string, string, string, ...string[]]>;
+    };
+    if (payload.code !== '0' || !Array.isArray(payload.data)) return null;
+    const match = payload.data.find(
+      (row) => Math.abs(Number(row[0]) - openTimeMs) < 60_000 && Number(row[8] ?? '1') === 1
+    );
+    if (!match) return null;
+    return {
+      time: Number(match[0]),
+      open: Number(match[1]),
+      high: Number(match[2]),
+      low: Number(match[3]),
+      close: Number(match[4]),
+      volume: Number(match[5]),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Exact closed 5m bar from Bybit spot (independent fallback). */
+export async function fetchExactBybitCandle(
+  binanceSymbol: string,
+  openTimeMs: number
+): Promise<Candle | null> {
+  try {
+    const url =
+      `https://api.bybit.com/v5/market/kline?category=spot&symbol=${encodeURIComponent(binanceSymbol)}` +
+      `&interval=5&start=${openTimeMs}&end=${openTimeMs + 5 * 60_000 - 1}&limit=1`;
+    const res = await fetch(url, {
+      headers: FETCH_HEADERS,
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return null;
+    const payload = (await res.json()) as BybitKlineResponse;
+    const row = payload.result?.list?.[0];
+    if (payload.retCode !== 0 || !row || Math.abs(Number(row[0]) - openTimeMs) >= 60_000) {
+      return null;
+    }
+    return {
+      time: Number(row[0]),
+      open: Number(row[1]),
+      high: Number(row[2]),
+      low: Number(row[3]),
+      close: Number(row[4]),
+      volume: Number(row[5]),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Single source of truth for settlements (server AND client via /api/candle):
+ * the exact CLOSED 5m bar of the target candle, from a fixed venue order
+ * (OKX -> Bybit -> Binance) so entry/close never mix venues.
+ */
+export async function fetchExactClosedCandle(
+  assetId: AssetId,
+  openTimeMs: number
+): Promise<Candle | null> {
+  if (assetId === 'EURUSD') {
+    return fetchExactYahooBar(openTimeMs);
+  }
+  const symbol = BINANCE_SYMBOLS[assetId];
+
+  try {
+    const okx = await fetchExactOkxCandle(symbol, openTimeMs);
+    if (okx) return okx;
+  } catch {
+    // Try next venue
+  }
+  try {
+    const bybit = await fetchExactBybitCandle(symbol, openTimeMs);
+    if (bybit) return bybit;
+  } catch {
+    // Try next venue
+  }
+  try {
+    const binance = await fetchExactBinanceCandle(assetId, openTimeMs);
+    if (binance) return binance;
+  } catch {
+    // All venues failed
   }
   return null;
 }

@@ -91,6 +91,12 @@ export function SignalHistoryTable({
         </div>
       </div>
 
+      {/* Settlement convention hint */}
+      <p className="border-t border-[#1E293B]/50 px-4 pt-2 text-[11px] leading-4 text-slate-500 sm:px-5">
+        قرارداد اعداد: ورود = قیمت باز‌شدن کندل هدف · تسویه = قیمت بسته‌شدن همان کندل · بردِ صعودی فقط
+        وقتی که تسویه بالاتر از ورود و بردِ نزولی فقط وقتی که تسویه پایین‌تر از ورود باشد.
+      </p>
+
       {/* Clean Compact Table */}
       {!collapsed && (
         <div className="border-t border-[#1E293B]">
@@ -183,13 +189,15 @@ export function SignalHistoryTable({
                                 )}
                               </span>
 
-                              <button
-                                type="button"
-                                onClick={() => onManualSettle(sig.id)}
-                                className="text-[11px] text-slate-400 underline-offset-4 transition-colors hover:text-amber-300 hover:underline"
-                              >
-                                تسویه
-                              </button>
+                              {secsLeft === 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => onManualSettle(sig.id)}
+                                  className="text-[11px] text-slate-400 underline-offset-4 transition-colors hover:text-amber-300 hover:underline"
+                                >
+                                  تسویه
+                                </button>
+                              )}
                             </div>
                           )}
 
