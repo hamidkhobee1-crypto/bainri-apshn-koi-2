@@ -1,4 +1,4 @@
-import { Activity, Clock, Volume2, VolumeX, Wifi } from 'lucide-react';
+import { Activity, Clock, Database, Volume2, VolumeX, Wifi } from 'lucide-react';
 
 interface HeaderProps {
   sessionName: string;
@@ -7,6 +7,7 @@ interface HeaderProps {
   settledCount: number;
   soundEnabled: boolean;
   wsConnected: boolean;
+  dbOnline: boolean | null;
   onToggleSound: () => void;
 }
 
@@ -17,6 +18,7 @@ export function Header({
   settledCount,
   soundEnabled,
   wsConnected,
+  dbOnline,
   onToggleSound,
 }: HeaderProps) {
   return (
@@ -43,6 +45,34 @@ export function Header({
             />
             <span className={wsConnected ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
               {wsConnected ? 'داده زنده آنلاین' : 'همگام‌سازی سرور'}
+            </span>
+          </div>
+
+          {/* Cloud DB Sync Status */}
+          <div className="flex items-center gap-1.5 text-xs">
+            <Database
+              className={`h-3.5 w-3.5 shrink-0 ${
+                dbOnline === true
+                  ? 'text-emerald-400'
+                  : dbOnline === false
+                  ? 'text-slate-500'
+                  : 'text-amber-400'
+              }`}
+            />
+            <span
+              className={`font-medium ${
+                dbOnline === true
+                  ? 'text-emerald-400'
+                  : dbOnline === false
+                  ? 'text-slate-500'
+                  : 'text-amber-400'
+              }`}
+            >
+              {dbOnline === true
+                ? 'همگام با ابر'
+                : dbOnline === false
+                ? 'ذخیره محلی'
+                : 'اتصال دیتابیس…'}
             </span>
           </div>
 

@@ -130,10 +130,11 @@ async function fetchFromBinanceEndpoint(
   }));
 }
 
-async function fetchFromCryptoCompare(asset: AssetConfig): Promise<Candle[]> {
-  const url = `https://min-api.cryptocompare.com/data/v2/histominute?fsym=${encodeURIComponent(
-    asset.ccFsym
-  )}&tsym=${encodeURIComponent(asset.ccTsym)}&limit=60&aggregate=5`;
+async function fetchFromOkx(asset: AssetConfig): Promise<Candle[]> {
+  const instId = `${asset.binanceSymbol.slice(0, -4)}-USDT`;
+  const url = `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(
+    instId
+  )}&bar=5m&limit=220`;
 
   const response = await fetch(url, {
     signal: AbortSignal.timeout(4500),
@@ -141,36 +142,30 @@ async function fetchFromCryptoCompare(asset: AssetConfig): Promise<Candle[]> {
   });
 
   if (!response.ok) {
-    throw new Error(`CryptoCompare HTTP ${response.status}`);
+    throw new Error(`OKX HTTP ${response.status}`);
   }
 
   const payload = (await response.json()) as {
-    Response?: string;
-    Data?: {
-      Data?: Array<{
-        time: number;
-        open: number;
-        high: number;
-        low: number;
-        close: number;
-        volumefrom: number;
-      }>;
-    };
+    code?: string;
+    data?: Array<[string, string, string, string, string, string, ...string[]]>;
   };
 
-  const rows = payload?.Data?.Data;
-  if (payload?.Response === 'Error' || !Array.isArray(rows) || rows.length < 30) {
-    throw new Error('Insufficient CryptoCompare bars');
+  const rows = payload?.data;
+  if (payload?.code !== '0' || !Array.isArray(rows) || rows.length < 30) {
+    throw new Error('Insufficient OKX bars');
   }
 
-  return rows.slice(-220).map((bar) => ({
-    time: bar.time * 1000,
-    open: Number(bar.open),
-    high: Number(bar.high),
-    low: Number(bar.low),
-    close: Number(bar.close),
-    volume: Number(bar.volumefrom ?? 0),
+  const candles = rows.map((row) => ({
+    time: Number(row[0]),
+    open: Number(row[1]),
+    high: Number(row[2]),
+    low: Number(row[3]),
+    close: Number(row[4]),
+    volume: Number(row[5]),
   }));
+  // OKX returns newest-first
+  candles.reverse();
+  return candles.slice(-220);
 }
 
 export async function fetchMarketCandles(asset: AssetConfig): Promise<MarketFeedResult> {
@@ -199,12 +194,12 @@ export async function fetchMarketCandles(asset: AssetConfig): Promise<MarketFeed
     );
     return { candles, source: 'binance', fetchedAt };
   } catch {
-    // Try CryptoCompare
+    // Try OKX
   }
 
   try {
-    const candles = await fetchFromCryptoCompare(asset);
-    return { candles, source: 'cryptocompare', fetchedAt };
+    const candles = await fetchFromOkx(asset);
+    return { candles, source: 'okx', fetchedAt };
   } catch {
     // Fallback to synthetic
   }

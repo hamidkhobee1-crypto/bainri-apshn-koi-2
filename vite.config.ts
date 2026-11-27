@@ -39,6 +39,14 @@ export default defineConfig(() => {
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      // In local dev, /api/* is proxied to `wrangler dev` (port 8787).
+      // Run: npm run dev:worker  +  npm run dev
+      proxy: {
+        '/api': {
+          target: 'http://127.0.0.1:8787',
+          changeOrigin: false,
+        },
+      },
     },
   };
 });

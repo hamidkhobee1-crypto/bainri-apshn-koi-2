@@ -46,8 +46,8 @@ export type MarketDataSource =
   | 'binance_ws'
   | 'binance_vision'
   | 'binance'
+  | 'okx'
   | 'yahoo_fx'
-  | 'cryptocompare'
   | 'synthetic';
 
 export interface MarketFeedResult {

@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "bainri-apshn-koi-2",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "triggers": {
+    // NOTE: Workers Free plan allows 5 cron triggers per account.
+    // This account is at the limit, so the cron is shipped disabled.
+    // The client still settles signals and PATCHes the DB, so nothing is lost.
+    // To enable server-side settlement later (after freeing a slot or upgrading),
+    // replace [] with ["* * * * *"] and run: npm run deploy
+    "crons": []
+  },
+  "observability": {
+    "enabled": true
+  }
+}

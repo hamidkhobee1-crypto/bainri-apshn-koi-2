@@ -14,6 +14,7 @@ import {
   fetchMarketCandles,
 } from './services/marketData';
 import { subscribeBinanceKlineStream } from './services/realtimeStream';
+import { apiFetchSignals, apiPushSettlement, apiPushSignal } from './services/historyApi';
 import {
   AssetId,
   Candle,
@@ -122,6 +123,8 @@ export default function App() {
   const [sessionState, setSessionState] = useState(() => getSessionStatus(new Date()));
   const [autoSelectBest, setAutoSelectBest] = useState<boolean>(true);
   const [scanningAll, setScanningAll] = useState<boolean>(false);
+  // Cloud DB sync status: null = probing, true = synced, false = local-only mode
+  const [dbOnline, setDbOnline] = useState<boolean | null>(null);
 
   const candlesCacheRef = useRef<Partial<Record<AssetId, Candle[]>>>({});
   const closedKlinesRef = useRef<Record<string, Candle>>({});
@@ -131,6 +134,9 @@ export default function App() {
   const tickersRef = useRef<Partial<Record<AssetId, TickerSnapshot>>>(tickers);
   const liveCandlesRef = useRef<Partial<Record<AssetId, Candle>>>(liveCandles);
   const settlingRef = useRef<boolean>(false);
+  const pushedIdsRef = useRef<Set<string>>(new Set());
+  const settledIdsRef = useRef<Set<string>>(new Set());
+  const dbOnlineRef = useRef<boolean | null>(null);
   const triggeredBucketRef = useRef<number | null>(null);
   const lastOpenedBucketRef = useRef<number>(Math.floor(Date.now() / FIVE_MINUTES_MS));
   const selectedAssetRef = useRef<AssetId>(selectedAssetId);
@@ -145,6 +151,7 @@ export default function App() {
     autoSelectRef.current = autoSelectBest;
   }, [autoSelectBest]);
 
+  // Persist locally and mirror every change to the Turso-backed cloud API
   useEffect(() => {
     signalsRef.current = signals;
     try {
@@ -152,7 +159,83 @@ export default function App() {
     } catch {
       // Ignore storage quota errors
     }
+
+    if (signals.length === 0) return;
+
+    const syncRecord = async (sig: SignalRecord): Promise<void> => {
+      if (!pushedIdsRef.current.has(sig.id)) {
+        const ok = await apiPushSignal(sig);
+        if (ok) {
+          pushedIdsRef.current.add(sig.id);
+          if (dbOnlineRef.current !== true) {
+            dbOnlineRef.current = true;
+            setDbOnline(true);
+          }
+        }
+      }
+      if (sig.status !== 'PENDING' && !settledIdsRef.current.has(sig.id)) {
+        const ok = await apiPushSettlement(
+          sig.id,
+          sig.status,
+          sig.closePrice ?? sig.entryPrice,
+          sig.entryPrice
+        );
+        if (ok) {
+          settledIdsRef.current.add(sig.id);
+          if (dbOnlineRef.current !== true) {
+            dbOnlineRef.current = true;
+            setDbOnline(true);
+          }
+        }
+      }
+    };
+
+    for (const sig of signals.slice(0, 120)) {
+      void syncRecord(sig);
+    }
   }, [signals]);
+
+  // One-time hydration from the shared cloud database (multi-device history)
+  useEffect(() => {
+    let cancelled = false;
+    const hydrate = async () => {
+      const remote = await apiFetchSignals(300);
+      if (cancelled) return;
+      if (remote === null) {
+        dbOnlineRef.current = false;
+        setDbOnline(false);
+        return;
+      }
+      dbOnlineRef.current = true;
+      setDbOnline(true);
+      if (remote.length === 0) return;
+
+      remote.forEach((r) => {
+        pushedIdsRef.current.add(r.id);
+        if (r.status !== 'PENDING') {
+          settledIdsRef.current.add(r.id);
+        }
+      });
+
+      setSignals((prev) => {
+        const map = new Map(prev.map((s) => [s.id, s]));
+        for (const r of remote) {
+          const local = map.get(r.id);
+          if (!local) {
+            map.set(r.id, r);
+          } else if (local.status === 'PENDING' && r.status !== 'PENDING') {
+            // Server-settled truth (Cron) wins over a stale local PENDING
+            map.set(r.id, r);
+          }
+        }
+        return [...map.values()].sort((a, b) => b.issuedAt - a.issuedAt).slice(0, 200);
+      });
+    };
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     tickersRef.current = tickers;
@@ -741,6 +824,7 @@ export default function App() {
         settledCount={settledCount}
         soundEnabled={soundEnabled}
         wsConnected={wsConnected}
+        dbOnline={dbOnline}
         onToggleSound={handleToggleSound}
       />
 

@@ -1,6 +1,6 @@
 {
   "name": "اوراکل کوانت | پیش‌بینی ۵ دقیقه‌ای",
-  "description": "ترمینال کوانت پیش‌بینی کندل بعدی باینری آپشن در تایم‌فریم ۵ دقیقه با موتور الگوریتمی ۸ لایه و داده‌های لحظه‌ای بازار",
+  "description": "ترمینال کوانت پیش‌بینی کندل بعدی باینری آپشن در تایم‌فریم ۵ دقیقه با موتور الگوریتمی ۸ لایه، پیشینه ابری سیگنال‌ها روی Turso و استقرار روی Cloudflare Workers",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }
