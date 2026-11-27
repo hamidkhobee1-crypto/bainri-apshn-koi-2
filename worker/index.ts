@@ -85,23 +85,23 @@ async function countDueSignals(env: Env): Promise<number> {
   }
 }
 
-/** Settle due signals inline (small batches) or in the background. */
+/** Settle due signals on read: bounded inline attempt + guaranteed background
+ *  continuation. Double execution is safe (UPDATE ... WHERE status='PENDING'). */
 async function lazySettle(
   c: { env: Env; executionCtx: { waitUntil(promise: Promise<unknown>): void } }
 ): Promise<void> {
   const due = await countDueSignals(c.env);
   if (due === 0) return;
-  if (due <= 5) {
-    try {
-      await settleDueSignals(c.env, Date.now());
-    } catch {
-      // Client fallback still applies; next read retries
-    }
-    return;
+  const work = settleDueSignals(c.env, Date.now()).catch(() => undefined);
+  c.executionCtx.waitUntil(work);
+  if (due <= 3) {
+    // Inline attempt bounded to 5s so history reads stay fast; if it exceeds
+    // the budget the response returns and work continues in the background.
+    await Promise.race([
+      work,
+      new Promise((resolve) => setTimeout(resolve, 5000)),
+    ]);
   }
-  c.executionCtx.waitUntil(
-    settleDueSignals(c.env, Date.now()).catch(() => undefined)
-  );
 }
 
 /* ------------------------------------------------------------------ */
